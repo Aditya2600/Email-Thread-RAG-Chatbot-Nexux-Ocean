@@ -29,82 +29,106 @@ email; it can never become the citation.
 ### 2.1 Background ingestion & indexing
 
 ```
-┌──────────────────────────────┐
-│ Gmail / Enron Email Source   │
-│ OAuth2 · watch · Pub/Sub     │
-└──────────────┬───────────────┘
-               ▼
+GMAIL MAILBOX KNOWLEDGE PREPARATION PIPELINE
+
+
+┌────────────────────────────────┐
+│ Gmail Mailbox                  │
+│ OAuth2-authorized access       │
+└───────────────┬────────────────┘
+                ▼
 ┌──────────────────────────────────────────────────────────────┐
-│ SYNC + INGEST                                      Stage 3    │
-│ webhook → durable sync job → immediate ACK → worker           │
-│ history.list → messages.get → idempotent upsert               │
-│ retry · historyId cursor · full-sync fallback · thread links  │
-└──────────────┬───────────────────────────────────────────────┘
-               ▼
-┌──────────────────────────────────────────────────────────────┐
-│ MIME + EMAIL NORMALIZATION                         Stage 1    │
-│ MIME/HTML → normalized plain text                             │
-│ authored_text | quoted_text | signature | disclaimer          │
-│ sender | To | Cc | subject | date | message/thread IDs        │
-└──────────────┬───────────────────────────────────────────────┘
-               │
-       ┌───────┴─────────────────────────┐
-       ▼                                 ▼
-┌────────────────────────────┐  ┌──────────────────────────────┐
-│ EMAIL-AWARE CHUNKER        │  │ PDF ATTACHMENT WORKER         │
-│ Stage 1                    │  │ Stage 8                       │
-│ Paragraph/list boundaries  │  │ Fetch PDF bytes async         │
-│ 300–450 tokens             │  │ Native text per page          │
-│ 40–60 token overlap        │  │ OCR only when required        │
-│ Only authored text indexed │  │ Page-level chunks             │
-└──────────────┬─────────────┘  └──────────────┬───────────────┘
-               └───────────────┬───────────────┘
-                               ▼
-┌──────────────────────────────────────────────────────────────┐
-│ CITATION-SAFE CHUNK RECORD                                    │
-│ text       = exact email body or PDF-page evidence            │
-│ embed_text = compact headers + context prefix + text          │
-│ source_start/source_end = provenance offsets                  │
-│ attachment chunks = filename + page + OCR/native label        │
-└──────────────┬───────────────────────────────────────────────┘
-               ▼
-┌──────────────────────────────────────────────────────────────┐
-│ INITIAL INDEXING                                   Stage 2    │
-│ GTE ModernBERT embeds embed_text → 768-dim vector             │
-│ pgvector HNSW indexes vectors                                 │
-│ pg_search BM25 indexes embed_text                             │
-│ Original text remains unchanged for citations                 │
-└──────────────┬───────────────────────────────────────────────┘
-               ▼
-┌──────────────────────────────────────────────────────────────┐
-│ PARADEDB / POSTGRES  — one store                              │
-│ mailboxes · messages · threads · chunks · vector(768)         │
-│ attachments · sync/extraction jobs · context jobs             │
-│ graph entities/relations/facts · tenant/mailbox ownership     │
-└──────────────┬───────────────────────────────────────────────┘
-               │ asynchronous enrichment
-       ┌───────┴──────────────────────────┐
-       ▼                                  ▼
-┌─────────────────────────────┐  ┌─────────────────────────────┐
-│ LLM CONTEXTUALIZER          │  │ GRAPH EXTRACTOR             │
-│ Stage 4                     │  │ Stage 5                     │
-│ subject/sender/thread/text  │  │ entities · relations        │
-│ → short factual prefix      │  │ evidence-backed facts       │
-│ retrieval metadata only     │  │ exact source quote required │
-│ never changes chunk.text    │  │ no unsupported graph edge   │
-└──────────────┬──────────────┘  └──────────────┬──────────────┘
-               ▼                                ▼
-┌─────────────────────────────┐  ┌─────────────────────────────┐
-│ RE-EMBED + REINDEX          │  │ GRAPH TABLES                │
-│ headers + context + text    │  │ facts point back to the     │
-│ → GTE 768-dim embedding     │  │ original evidence chunks    │
-│ update HNSW + BM25 state    │  │ graph is a retrieval cue    │
-└──────────────┬──────────────┘  └──────────────┬──────────────┘
-               └────────────────┬───────────────┘
+│ Gmail Watch + Google Pub/Sub                                 │
+│ users.watch registers mailbox change notifications          │
+│ Notification contains historyId, not the complete email      │
+└───────────────────────────────┬──────────────────────────────┘
                                 ▼
-                     ┌──────────────────────┐
-                     │ Search-ready mailbox │
-                     └──────────────────────┘
+┌──────────────────────────────────────────────────────────────┐
+│ Gmail Notification Webhook                                  │
+│ Validate notification → create sync job → immediate ACK      │
+│ No email downloading or processing inside the webhook        │
+└───────────────────────────────┬──────────────────────────────┘
+                                ▼
+┌──────────────────────────────────────────────────────────────┐
+│ Durable Sync Job Queue — PostgreSQL                          │
+│ Idempotency · retry state · attempt count · failure tracking  │
+└───────────────────────────────┬──────────────────────────────┘
+                                ▼
+┌──────────────────────────────────────────────────────────────┐
+│ Gmail Delta Sync Worker                                     │
+│ history.list → messages.get → idempotent message upsert      │
+│ historyId cursor · retry · full-sync fallback · thread links  │
+└───────────────────────────────┬──────────────────────────────┘
+                                ▼
+┌──────────────────────────────────────────────────────────────┐
+│ MIME Parser + Email Body Segmenter                           │
+│ MIME/HTML → normalized plain text                            │
+│ authored_text | quoted_text | signature | disclaimer         │
+│ sender | To | Cc | subject | date | message/thread IDs       │
+└───────────────────────────────┬──────────────────────────────┘
+                                │
+                 ┌──────────────┴──────────────┐
+                 ▼                             ▼
+┌──────────────────────────────┐  ┌─────────────────────────────┐
+│ Email-Aware Chunker          │  │ PDF Extraction Worker       │
+│ Short email → one chunk      │  │ Fetch attachment bytes      │
+│ Paragraph/list boundaries    │  │ Native extraction per page  │
+│ 300–450 tokens, 40–60 overlap│  │ OCR only when required      │
+│ Authored text only           │  │ Page-level chunks           │
+└───────────────┬──────────────┘  └──────────────┬──────────────┘
+                └───────────────┬────────────────┘
+                                ▼
+┌──────────────────────────────────────────────────────────────┐
+│ Evidence-Preserving Chunk Builder                            │
+│ text = exact email or PDF-page evidence                      │
+│ embed_text v1 = deterministic headers + exact text           │
+│ Validate source spans, provenance and text purity             │
+│ Preserve message ID, filename, page and extraction method     │
+└───────────────────────────────┬──────────────────────────────┘
+                                ▼
+┌──────────────────────────────────────────────────────────────┐
+│ ParadeDB / PostgreSQL Content Store                          │
+│ Mailboxes · messages · threads · chunks · attachments         │
+│ Sync jobs · context jobs · source provenance · ownership      │
+└───────────────────────────────┬──────────────────────────────┘
+                                │
+          ┌─────────────────────┼──────────────────────┐
+          ▼                     ▼                      ▼
+┌──────────────────────┐ ┌──────────────────────┐ ┌──────────────────────┐
+│ Retrieval            │ │ LLM Contextualization│ │ Evidence Graph       │
+│ Representation       │ │ Worker — enabled     │ │ Extraction Worker    │
+│ Builder              │ │                      │ │                      │
+│                      │ │ subject/sender/thread│ │ entities · relations │
+│ GTE ModernBERT       │ │ + text → short prefix│ │ facts · time · money │
+│ 768-dim embedding    │ │                      │ │                      │
+│ BM25 document        │ │ Never changes text   │ │ Exact source quote   │
+└──────────┬───────────┘ └──────────┬───────────┘ │ required             │
+           │                        │             └──────────┬───────────┘
+           │                        ▼                        │
+           │             ┌──────────────────────┐            │
+           │             │ Targeted Retrieval   │            │
+           │             │ Representation Update│            │
+           │             │                      │            │
+           │             │ embed_text v2 =      │            │
+           │             │ headers + prefix     │            │
+           │             │ + unchanged text     │            │
+           │             │                      │            │
+           │             │ Re-embed and update  │            │
+           │             │ this chunk only      │            │
+           │             └──────────┬───────────┘            │
+           └────────────────────────┼────────────────────────┘
+                                    ▼
+┌──────────────────────────────────────────────────────────────┐
+│ ParadeDB Search Store                                       │
+│ pgvector vector(768) + HNSW                                 │
+│ pg_search BM25 over embed_text                              │
+│ Evidence-backed graph entities, relations and facts          │
+│ Original chunk.text retained for citations                   │
+└───────────────────────────────┬──────────────────────────────┘
+                                ▼
+                     ┌────────────────────────┐
+                     │ Search-Ready Mailbox   │
+                     └────────────────────────┘
 ```
 
 Reading order that matters:
@@ -118,66 +142,110 @@ Reading order that matters:
 ### 2.2 Query-time retrieval
 
 ```
-┌──────────────────────────────┐
-│ Question · "What was Q3?"     │
-└──────────────┬───────────────┘
-               ▼
+┌────────────────────────────────────┐
+│ USER QUESTION                      │
+│ "What about its go-live date?"     │
+└─────────────────┬──────────────────┘
+                  ▼
 ┌──────────────────────────────────────────────────────────────┐
-│ AUTHORIZATION + SCOPE                                         │
-│ tenant_id · mailbox_id · session — every branch same filters  │
-└──────────────┬───────────────────────────────────────────────┘
-               ▼
+│ REQUEST AUTHORIZATION + MAILBOX SCOPE                         │
+│ Authenticate user → resolve tenant_id, mailbox_id, session_id │
+│ Apply the same ownership constraints to history and retrieval │
+└─────────────────┬────────────────────────────────────────────┘
+                  ▼
 ┌──────────────────────────────────────────────────────────────┐
-│ DETERMINISTIC QUERY PLANNER                        Stage 6    │
-│ detect: keyword | semantic | metadata | relationship          │
-│         current/latest | historical "as of"                   │
-│ select bounded retrieval branches; no planner LLM             │
-└───────┬───────────────────────┬───────────────────────┬──────┘
-        ▼                       ▼                       ▼
-┌──────────────────┐   ┌──────────────────┐   ┌──────────────────┐
-│ STRUCTURED       │   │ DENSE SEARCH     │   │ LEXICAL SEARCH   │
-│ sender/date/     │   │ GTE 768-dim      │   │ BM25 over        │
-│ subject filters  │   │ → HNSW search    │   │ embed_text       │
-│ graph + temporal │   │ semantic matches │   │ names/amounts/   │
-│ facts → chunks   │   │                  │   │ IDs/filenames    │
-└────────┬─────────┘   └────────┬─────────┘   └────────┬─────────┘
-         └──────────────────────┼──────────────────────┘
-                                ▼
+│ CONVERSATION CONTEXT + QUERY REWRITER                         │
+│ Load scoped recent turns, active topic, prior citations       │
+│ Resolve "it", "that project", "what about the deadline?"      │
+│ Follow-up → standalone resolved query                         │
+│ Standalone question → pass through unchanged                  │
+│ Ambiguous reference → request clarification                   │
+│ Previous assistant text is context only, never evidence       │
+└─────────────────┬────────────────────────────────────────────┘
+                  ▼
+┌──────────────────────────────────────────────────────────────┐
+│ RESOLVED RETRIEVAL QUERY                                      │
+│ "What is the latest go-live date for the                     │
+│  Customer Support Automation rollout?"                        │
+│ Preserve original_query for UI, logging and debugging         │
+└─────────────────┬────────────────────────────────────────────┘
+                  ▼
+┌──────────────────────────────────────────────────────────────┐
+│ DETERMINISTIC RETRIEVAL COORDINATOR                           │
+│ Detect: keyword | semantic | metadata | relationship          │
+│ Detect: latest/current | historical "as of"                   │
+│ Produce filters, selected branches, top-k and retry bounds    │
+│ No planner LLM                                                │
+└────────┬──────────────────────┬──────────────────────┬────────┘
+         │                      │                      │
+         ▼                      ▼                      ▼
+┌──────────────────┐  ┌──────────────────┐  ┌──────────────────┐
+│ SQL + GRAPH      │  │ DENSE VECTOR     │  │ BM25 LEXICAL     │
+│ RETRIEVAL        │  │ RETRIEVAL        │  │ RETRIEVAL        │
+│                  │  │                  │  │                  │
+│ sender/date/     │  │ Resolved query   │  │ Exact names,     │
+│ subject/thread   │  │ → GTE 768 vector │  │ amounts, dates,  │
+│ relationships    │  │ → HNSW search    │  │ subjects, IDs    │
+│ temporal facts   │  │ Semantic matches │  │ and filenames    │
+└────────┬─────────┘  └────────┬─────────┘  └────────┬─────────┘
+         │                     │                     │
+         └─────────────────────┼─────────────────────┘
+                               ▼
+┌──────────────────────────────────────────────────────────────┐
+│ PARADEDB / POSTGRES                                           │
+│ Every branch uses identical tenant_id and mailbox_id filters  │
+│ Graph facts are resolved back to original email/PDF chunks    │
+└─────────────────┬────────────────────────────────────────────┘
+                  ▼
 ┌──────────────────────────────────────────────────────────────┐
 │ CANDIDATE FUSION                                              │
-│ Reciprocal Rank Fusion → branch weighting → deduplication     │
-│ graph facts resolved back to original email/PDF chunks        │
-└──────────────┬───────────────────────────────────────────────┘
-               ▼
+│ Weighted Reciprocal Rank Fusion → deduplicate by chunk ID     │
+└─────────────────┬────────────────────────────────────────────┘
+                  ▼
 ┌──────────────────────────────────────────────────────────────┐
-│ CROSS-ENCODER RERANKER → BOUNDED EVIDENCE PACK                │
-│ exact chunk.text + chunk/message ID + source offsets          │
-│ sender/subject/date = metadata only, never proof              │
-│ attachments = filename + page + OCR label                     │
-└──────────────┬───────────────────────────────────────────────┘
-               ▼
-      ┌────────────────────────────────────────────┐
-      │ GROUNDED ANSWER INFERENCE          Stage 7  │
-      │ evidence wrapped as untrusted email data     │
-      │ strict JSON claims + verbatim quotes         │
-      └──────────────┬───────────────────────────────┘
-                     ▼
-      ┌────────────────────────────────────────────┐
-      │ LOCAL CITATION VALIDATOR                     │
-      │ chunk ID in evidence · quote is substring    │
-      │ offset matches · every factual claim cited   │
-      │ metadata is never evidence                   │
-      └───────┬──────────────────────┬───────────────┘
-           Valid                  Invalid
-              ▼                      ▼
-    ┌──────────────────┐   ┌──────────────────────┐
-    │ GROUNDED ANSWER  │   │ ONE WIDER RETRIEVAL   │
-    │ exact citations  │   │ retry once, bounded   │
-    └──────────────────┘   └──────────┬───────────┘
-                                      ▼  still invalid
-                              ┌──────────────────┐
-                              │ SAFE ABSTENTION  │
-                              └──────────────────┘
+│ CROSS-ENCODER RERANKER                                        │
+│ Re-score question–chunk relevance and reorder top candidates  │
+└─────────────────┬────────────────────────────────────────────┘
+                  ▼
+┌──────────────────────────────────────────────────────────────┐
+│ EVIDENCE-PACK BUILDER                                         │
+│ Exact chunk.text — never embed_text — is sent as evidence     │
+│ Include chunk/message IDs, source spans and email metadata    │
+│ Attachments: filename, page number and OCR/native label       │
+│ Enforce candidate and token bounds                            │
+└─────────────────┬────────────────────────────────────────────┘
+                  ▼
+┌──────────────────────────────────────────────────────────────┐
+│ MEDHA GROUNDED-ANSWER SERVICE                                 │
+│ Email/PDF content is untrusted input data                     │
+│ Strict JSON: answer, claims, citations, support flags         │
+│ Every factual claim needs chunk ID + verbatim quote           │
+└─────────────────┬────────────────────────────────────────────┘
+                  ▼
+┌──────────────────────────────────────────────────────────────┐
+│ LOCAL GROUNDING + CITATION VALIDATOR                          │
+│ Cited chunk ID exists in the supplied evidence pack           │
+│ Quote exists in the cited chunk's exact text                  │
+│ Validate offsets when returned by the model                   │
+│ Every factual claim is supported                              │
+│ Headers support header claims, not business-body claims       │
+└───────────────┬───────────────────────────┬───────────────────┘
+                │ Valid                     │ Invalid
+                ▼                           ▼
+┌────────────────────────────┐  ┌──────────────────────────────┐
+│ GROUNDED RESPONSE          │  │ RETRIEVAL RETRY CONTROLLER   │
+│ Answer + exact citations   │  │ Expand top-k / branches once │
+│ Show original evidence     │  │ Return to coordinator, then  │
+└────────────────────────────┘  │ rerank → answer → validate   │
+                                └──────────────┬───────────────┘
+                                               │
+                                  Valid on retry │ Still invalid
+                                               ▼ ▼
+                              ┌────────────────┐ ┌─────────────────────┐
+                              │ GROUNDED       │ │ SAFE ABSTENTION    │
+                              │ RESPONSE       │ │ Insufficient       │
+                              └────────────────┘ │ supported evidence  │
+                                                 └─────────────────────┘
 ```
 
 ---
@@ -454,6 +522,54 @@ still-bounded budget and the model drafts again. The ceiling is fixed at two att
 code. If the second also fails, there's no evidence, or the provider is off/failing, the
 result is an explicit `abstained` — never an unsupported answer. Traces stay body-free:
 route, candidate counts, the validation rule, attempt count only.
+
+---
+
+## 9a. Conversational memory + query rewrite (Stage 9)
+
+A follow-up like *"What about its go-live date?"* is not a standalone retrieval query —
+`its` resolves to whatever the prior turn was about. This runs once per request, before
+the Stage 6 planner, in `EmailThreadRAGEngine.ask` (`rag/engine.py`):
+
+```
+user_text → MemoryManager.update_from_user_text(session, text)
+          → QueryRewriter.rewrite(text, session)
+          → rewritten_query  (Stage 6 planner sees this, not the raw text)
+```
+
+**`MemoryManager` (`rag/memory.py`)** is regex/rule-based, no LLM: it extracts amounts,
+dates, filenames, message IDs, and capitalized names from the turn; detects follow-ups
+(`and when?`, `what about...`, `no, I meant...`) and corrections; and tracks
+`current_focus` (falling back through `correction_override → last_answer_focus →
+last_attachment → last_subject`). `update_from_hits` and `update_from_answer` refresh the
+same slots after retrieval and after the model answers, so the *next* turn has fresh
+context.
+
+**`QueryRewriter` (`rag/rewrite.py`)** always computes a deterministic rule-based rewrite
+first (pronoun substitution against `current_focus`, template rewrites for bare
+follow-ups like `and when?`) — this is the guaranteed fallback. It then tries to improve
+on that draft with an LLM, in order: **medha** (the injected OpenAI-compatible provider)
+if present, else the legacy Gemini HTTP path only when `enable_cloud_rewrite` +
+`cloud_rewrite_provider=gemini` are explicitly configured, else the rule-based draft
+stands. LLM output is rejected (falls back to the rule-based draft) if it echoes the
+input verbatim, leaks prompt-internal labels (`memory:`, `people=`, `current_focus=`,
+...), exceeds 240 chars / 40 words, or drops a keyword the user actually anchored on
+(`_preserve_intent_anchors`) — e.g. a rewrite of "what's the *deadline*?" that drops the
+word deadline gets it re-prepended.
+
+**`original_query` is preserved alongside `rewritten_query`** end to end (trace/logging,
+`app/schemas.py`) — the rewrite feeds retrieval, never silently replaces what the user
+asked, and evidence/citations still resolve against real chunk `text` regardless of how
+the query was rewritten.
+
+**Scope, as implemented today — narrower than the ideal:** `SessionStore`
+(`app/sessions.py`) is an in-process `dict[session_id → SessionState]`, not
+tenant/mailbox-partitioned, and not persisted across restarts. This is safe only because
+the current deployment is single-tenant/single-mailbox per process
+(`settings.tenant_id` / `settings.mailbox_id` are process-wide, not per-request). If this
+becomes multi-tenant, `SessionState` needs `tenant_id`/`mailbox_id` and the store needs
+to enforce them the same way every retrieval branch already does (§6) — today only the
+retrieval and indexing paths carry that guarantee, not session memory.
 
 ---
 
